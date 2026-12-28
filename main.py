@@ -1,4 +1,9 @@
-from datetime import datetime, timezone
+import os
+import base64
+
+from cryptography.hazmat.primitives import serialization, hashes
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKeyfrom datetime import datetime, timezone
 from html import escape
 from threading import Lock
 import time
@@ -1174,3 +1179,73 @@ setInterval(
 </body>
 </html>
 """)
+@app.get("/api/brti")
+def get_brti():
+
+    api_key = os.getenv("KALSHI_API_KEY_ID")
+    pem = os.getenv("KALSHI_PRIVATE_KEY")
+
+    if not api_key or not pem:
+        return {
+            "connected": False,
+            "status": "API credentials missing"
+        }
+
+    try:
+        private_key = serialization.load_pem_private_key(
+            pem.replace("\\n", "\n").encode(),
+            password=None
+        )
+
+        timestamp = str(int(time.time() * 1000))
+
+        path = "/trade-api/v2/cfbenchmarks/values"
+
+        message = f"{timestamp}GET{path}".encode()
+
+        if isinstance(private_key, Ed25519PrivateKey):
+            signature = private_key.sign(message)
+        else:
+            signature = private_key.sign(
+                message,
+                padding.PSS(
+                    mgf=padding.MGF1(hashes.SHA256()),
+                    salt_length=padding.PSS.DIGEST_LENGTH
+                ),
+                hashes.SHA256()
+            )
+
+        headers = {
+            "KALSHI-ACCESS-KEY": api_key,
+            "KALSHI-ACCESS-TIMESTAMP": timestamp,
+            "KALSHI-ACCESS-SIGNATURE": base64.b64encode(
+                signature
+            ).decode()
+        }
+
+        response = requests.get(
+            "https://external-api-read.kalshi.com" + path,
+            params={"id": "BRTI"},
+            headers=headers,
+            timeout=10
+        )
+
+        if response.status_code != 200:
+            return {
+                "connected": False,
+                "status": "BRTI request unsuccessful",
+                "http_status": response.status_code
+            }
+
+        return {
+            "connected": True,
+            "data": response.json().get("data"),
+            "auto_trading": False
+        }
+
+    except Exception:
+        return {
+            "connected": False,
+            "status": "BRTI connection or configuration error",
+            "auto_trading": False
+        }
