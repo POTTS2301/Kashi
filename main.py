@@ -1,20 +1,37 @@
 from datetime import datetime, timezone
 from html import escape
-import threading
+from threading import Lock
 import time
 
 import requests
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
-app = FastAPI(title="Kashi BTC Trading Bot")
+app = FastAPI(title="Kashi BTC 15-Minute Trading Bot")
 
-# Safety settings
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
 AUTO_TRADING = False
-MAX_TRADE = 5
-DAILY_LOSS_LIMIT = 15
+PAPER_MODE = True
 
-# Kalshi settings
+MAX_TRADE_USD = 5.00
+DAILY_LOSS_LIMIT_USD = 15.00
+
+ENTRY_WINDOW_SECONDS = 600
+MARKET_DURATION_SECONDS = 900
+
+PROFIT_ALERT_PERCENT = 15
+TAKE_PROFIT_PERCENT = 25
+LOSS_WARNING_PERCENT = -15
+
+EXIT_REVIEW_SECONDS = 90
+FINAL_WARNING_SECONDS = 30
+
+CACHE_SECONDS = 20
+ERROR_COOLDOWN_SECONDS = 120
+
 KALSHI_URL = (
     "https://external-api-read.kalshi.com"
     "/trade-api/v2/markets"
@@ -22,11 +39,7 @@ KALSHI_URL = (
 
 SERIES = "KXBTC15M"
 
-# Cache settings
-CACHE_SECONDS = 60
-RETRY_SECONDS = 120
-
-cache_lock = threading.Lock()
+cache_lock = Lock()
 
 market_cache = {
     "data": None,
@@ -35,23 +48,52 @@ market_cache = {
 }
 
 
+# --------------------------------------------------
+# TIME HELPERS
+# --------------------------------------------------
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def parse_time(value):
+    if not value:
+        return None
+
+    try:
+        return datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+    except (ValueError, TypeError):
+        return None
+
+
+# --------------------------------------------------
+# KALSHI MARKET DATA
+# --------------------------------------------------
+
 def get_kalshi_data():
+
     now = time.monotonic()
 
     with cache_lock:
 
-        # Reuse recent data
+        cached = market_cache["data"]
+
+        # Return recent cached information.
         if (
-            market_cache["data"] is not None
+            cached is not None
             and now - market_cache["updated"] < CACHE_SECONDS
         ):
-            return market_cache["data"]
+            return cached
 
-        # Respect cooldown after errors
+        # Prevent repeated requests during cooldown.
         if now < market_cache["retry_after"]:
+
             return {
                 "connected": False,
-                "status": "Cooling down",
+                "market_active": False,
+                "status": "API cooldown",
                 "retry_in_seconds": round(
                     market_cache["retry_after"] - now
                 ),
@@ -59,6 +101,7 @@ def get_kalshi_data():
             }
 
         try:
+
             response = requests.get(
                 KALSHI_URL,
                 params={
@@ -70,51 +113,98 @@ def get_kalshi_data():
             )
 
             if response.status_code == 429:
+
+                retry_header = response.headers.get(
+                    "Retry-After"
+                )
+
+                try:
+                    retry_seconds = max(
+                        ERROR_COOLDOWN_SECONDS,
+                        int(retry_header)
+                    )
+                except (ValueError, TypeError):
+                    retry_seconds = ERROR_COOLDOWN_SECONDS
+
                 market_cache["retry_after"] = (
-                    time.monotonic() + RETRY_SECONDS
+                    time.monotonic() + retry_seconds
                 )
 
                 return {
                     "connected": False,
-                    "status": "Kalshi rate limit reached",
-                    "retry_in_seconds": RETRY_SECONDS,
+                    "market_active": False,
+                    "status": "Kalshi rate limited",
+                    "retry_in_seconds": retry_seconds,
                     "auto_trading": False
                 }
 
             response.raise_for_status()
 
-            markets = response.json().get("markets", [])
+            markets = response.json().get(
+                "markets", []
+            )
 
-            current_time = datetime.now(timezone.utc)
+            current_time = utc_now()
+
             active_markets = []
 
             for market in markets:
+
                 if market.get("status") != "active":
                     continue
 
-                try:
-                    open_time = datetime.fromisoformat(
-                        market["open_time"].replace(
-                            "Z", "+00:00"
-                        )
-                    )
+                open_time = parse_time(
+                    market.get("open_time")
+                )
 
-                    close_time = datetime.fromisoformat(
-                        market["close_time"].replace(
-                            "Z", "+00:00"
-                        )
-                    )
+                close_time = parse_time(
+                    market.get("close_time")
+                )
 
-                    if open_time <= current_time < close_time:
-                        active_markets.append(market)
-
-                except (KeyError, TypeError, ValueError):
+                if not open_time or not close_time:
                     continue
 
-            if active_markets:
+                if open_time <= current_time < close_time:
+                    active_markets.append(market)
+
+            if not active_markets:
+
+                data = {
+                    "connected": True,
+                    "market_active": False,
+                    "status": "No active BTC market",
+                    "signal": "WAIT",
+                    "auto_trading": False
+                }
+
+            else:
+
                 market = min(
                     active_markets,
                     key=lambda item: item["close_time"]
+                )
+
+                open_time = parse_time(
+                    market["open_time"]
+                )
+
+                close_time = parse_time(
+                    market["close_time"]
+                )
+
+                elapsed = max(
+                    0,
+                    (current_time - open_time).total_seconds()
+                )
+
+                remaining = max(
+                    0,
+                    (close_time - current_time).total_seconds()
+                )
+
+                entry_allowed = (
+                    elapsed < ENTRY_WINDOW_SECONDS
+                    and remaining > 0
                 )
 
                 data = {
@@ -122,41 +212,72 @@ def get_kalshi_data():
                     "market_active": True,
                     "ticker": market.get("ticker"),
                     "title": market.get("title"),
-                    "target_price": market.get("floor_strike"),
-                    "yes_ask": market.get("yes_ask_dollars"),
-                    "no_ask": market.get("no_ask_dollars"),
-                    "close_time": market.get("close_time"),
+                    "target_price": market.get(
+                        "floor_strike"
+                    ),
+                    "yes_bid": market.get(
+                        "yes_bid_dollars"
+                    ),
+                    "yes_ask": market.get(
+                        "yes_ask_dollars"
+                    ),
+                    "no_bid": market.get(
+                        "no_bid_dollars"
+                    ),
+                    "no_ask": market.get(
+                        "no_ask_dollars"
+                    ),
+                    "open_time": market.get(
+                        "open_time"
+                    ),
+                    "close_time": market.get(
+                        "close_time"
+                    ),
+                    "seconds_remaining": round(
+                        remaining
+                    ),
+                    "entry_allowed": entry_allowed,
                     "signal": "WAIT",
+                    "signal_reason": (
+                        "Reference-price prediction model "
+                        "not configured"
+                    ),
                     "auto_trading": False
                 }
 
-            else:
-                data = {
-                    "connected": True,
-                    "market_active": False,
-                    "message": "No active BTC 15-minute market",
-                    "signal": "WAIT",
-                    "auto_trading": False
-                }
+            data["fetched_at"] = (
+                utc_now().isoformat()
+            )
 
             market_cache["data"] = data
-            market_cache["updated"] = time.monotonic()
+
+            market_cache["updated"] = (
+                time.monotonic()
+            )
+
             market_cache["retry_after"] = 0
 
             return data
 
         except (requests.RequestException, ValueError) as error:
+
             market_cache["retry_after"] = (
-                time.monotonic() + RETRY_SECONDS
+                time.monotonic()
+                + ERROR_COOLDOWN_SECONDS
             )
 
             return {
                 "connected": False,
+                "market_active": False,
                 "status": "Market data unavailable",
                 "error": str(error),
                 "auto_trading": False
             }
 
+
+# --------------------------------------------------
+# API ENDPOINTS
+# --------------------------------------------------
 
 @app.get("/api/kalshi")
 def kalshi_market():
@@ -165,213 +286,891 @@ def kalshi_market():
 
 @app.get("/api/status")
 def status():
+
     return {
-        "bot": "Kashi BTC Trading Bot",
+        "bot": "Kashi BTC 15-Minute Bot",
         "mode": "paper",
-        "auto_trading": AUTO_TRADING,
-        "max_trade": MAX_TRADE,
-        "daily_loss_limit": DAILY_LOSS_LIMIT,
-        "market_endpoint": "/api/kalshi"
+        "auto_trading": False,
+        "max_trade_usd": MAX_TRADE_USD,
+        "daily_loss_limit_usd": DAILY_LOSS_LIMIT_USD,
+        "entry_window_seconds": ENTRY_WINDOW_SECONDS,
+        "strategy_enabled": False,
+        "paper_position_storage": "browser"
     }
 
+
+@app.get("/healthz")
+def health():
+    return {"status": "ok"}
+
+
+# --------------------------------------------------
+# DASHBOARD
+# --------------------------------------------------
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
 
-    data = get_kalshi_data()
+    return HTMLResponse("""
+<!DOCTYPE html>
+<html lang="en">
 
-    updated = datetime.now(timezone.utc).strftime(
-        "%Y-%m-%d %H:%M:%S UTC"
-    )
+<head>
 
-    def safe(value):
-        if value is None:
-            return "N/A"
-        return escape(str(value))
+<meta charset="UTF-8">
 
-    connected = data.get("connected", False)
-    active = data.get("market_active", False)
+<meta name="viewport"
+content="width=device-width, initial-scale=1">
 
-    if connected and active:
-        connection = "CONNECTED"
-        ticker = safe(data.get("ticker"))
-        target = safe(data.get("target_price"))
-        yes_price = safe(data.get("yes_ask"))
-        no_price = safe(data.get("no_ask"))
-        close_time = safe(data.get("close_time"))
-        message = "Kalshi market data available"
+<title>Kashi BTC Trading Bot</title>
 
-    else:
-        connection = (
-            "CONNECTED - NO ACTIVE MARKET"
-            if connected
-            else "UNAVAILABLE"
-        )
+<style>
 
-        ticker = "N/A"
-        target = "N/A"
-        yes_price = "N/A"
-        no_price = "N/A"
-        close_time = "N/A"
+body {
+    background: #101827;
+    color: white;
+    font-family: Arial, sans-serif;
+    padding: 18px;
+    max-width: 700px;
+    margin: auto;
+}
 
-        message = safe(
-            data.get(
-                "message",
-                data.get(
-                    "status",
-                    "Waiting for market data"
-                )
-            )
-        )
+h1 {
+    color: #00e6a8;
+}
 
-    return f"""
-    <!DOCTYPE html>
-    <html lang="en">
+.card {
+    background: #1c2940;
+    padding: 20px;
+    border-radius: 12px;
+    margin-bottom: 15px;
+}
 
-    <head>
-        <meta charset="UTF-8">
+.green {
+    color: #00e6a8;
+}
 
-        <meta name="viewport"
-              content="width=device-width, initial-scale=1">
+.yellow {
+    color: #ffcc66;
+}
 
-        <meta http-equiv="refresh" content="60">
+.red {
+    color: #ff7777;
+}
 
-        <title>Kashi BTC Trading Bot</title>
+.big {
+    font-size: 30px;
+    font-weight: bold;
+}
 
-        <style>
-            body {{
-                background: #101827;
-                color: white;
-                font-family: Arial, sans-serif;
-                padding: 20px;
-                max-width: 650px;
-                margin: auto;
-            }}
+.row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 12px 0;
+}
 
-            h1 {{
-                color: #00e6a8;
-            }}
+input, select {
+    background: #101827;
+    color: white;
+    padding: 10px;
+    border: 1px solid #526078;
+    border-radius: 6px;
+    max-width: 100%;
+}
 
-            .card {{
-                background: #1c2940;
-                padding: 20px;
-                border-radius: 12px;
-                margin-bottom: 15px;
-            }}
+button {
+    background: #00e6a8;
+    color: #101827;
+    padding: 12px;
+    border: none;
+    border-radius: 8px;
+    font-weight: bold;
+    margin-top: 10px;
+    cursor: pointer;
+}
 
-            .green {{
-                color: #00e6a8;
-            }}
+button.secondary {
+    background: #526078;
+    color: white;
+}
 
-            .yellow {{
-                color: #ffcc66;
-            }}
+small {
+    color: #aeb9ca;
+}
 
-            .price {{
-                font-size: 26px;
-                font-weight: bold;
-            }}
+</style>
 
-            small {{
-                color: #aeb9ca;
-            }}
-        </style>
-    </head>
+</head>
 
-    <body>
+<body>
 
-        <h1>KASHI BTC 15-MINUTE BOT</h1>
+<h1>KASHI BTC 15-MINUTE BOT</h1>
 
-        <div class="card">
-            <h2>Bot Status</h2>
+<div class="card">
 
-            <p class="green">Dashboard Online</p>
+<h2>Bot Status</h2>
 
-            <p>Mode: Paper Trading</p>
+<p class="green">Dashboard Online</p>
 
-            <p class="yellow">Auto Trading: OFF</p>
-        </div>
+<p>Mode: Paper Trading</p>
 
-        <div class="card">
-            <h2>Kalshi Connection</h2>
+<p class="yellow">Automatic Trading: OFF</p>
 
-            <p>Status: {connection}</p>
+<p id="connection">Connecting to Kalshi...</p>
 
-            <p>{message}</p>
+</div>
 
-            <p>Market: BTC 15-Minute</p>
 
-            <p>Ticker: {ticker}</p>
-        </div>
+<div class="card">
 
-        <div class="card">
-            <h2>BTC Market Prices</h2>
+<h2>Market Countdown</h2>
 
-            <p>BTC Target Price:</p>
+<p id="countdown" class="big">--:--</p>
 
-            <p class="price">${target}</p>
+<p id="marketPhase">Checking market...</p>
 
-            <p>YES (UP) Ask:</p>
+<p id="ticker">Market: --</p>
 
-            <p class="price green">${yes_price}</p>
+</div>
 
-            <p>NO (DOWN) Ask:</p>
 
-            <p class="price yellow">${no_price}</p>
+<div class="card">
 
-            <small>
-                Contract prices exclude fees.
-                Data may be cached for up to 60 seconds.
-            </small>
-        </div>
+<h2>BTC Market Prices</h2>
 
-        <div class="card">
-            <h2>Market Closing Time</h2>
+<div class="row">
+<span>BTC Target</span>
+<strong id="target">--</strong>
+</div>
 
-            <p>{close_time}</p>
+<div class="row">
+<span>YES (UP) Ask</span>
+<strong id="yesAsk">--</strong>
+</div>
 
-            <small>UTC timezone</small>
-        </div>
+<div class="row">
+<span>NO (DOWN) Ask</span>
+<strong id="noAsk">--</strong>
+</div>
 
-        <div class="card">
-            <h2>Trading Signal</h2>
+<div class="row">
+<span>YES Bid</span>
+<strong id="yesBid">--</strong>
+</div>
 
-            <h1 class="yellow">WAIT</h1>
+<div class="row">
+<span>NO Bid</span>
+<strong id="noBid">--</strong>
+</div>
 
-            <p>
-                Trading strategy not configured.
-                No trade recommendation available.
-            </p>
-        </div>
+<small>
+Prices exclude fees.
+The market feed may be cached for 20 seconds.
+</small>
 
-        <div class="card">
-            <h2>Risk Management</h2>
+</div>
 
-            <p>Maximum Trade: ${MAX_TRADE}</p>
 
-            <p>Daily Loss Limit: ${DAILY_LOSS_LIMIT}</p>
+<div class="card">
 
-            <p>Real-Money Trading: DISABLED</p>
-        </div>
+<h2>Entry Signal</h2>
 
-        <div class="card">
-            <h2>Trading Performance</h2>
+<p id="signal" class="big yellow">WAIT</p>
 
-            <p>Trades: 0</p>
+<p id="signalReason">
+Waiting for market information.
+</p>
 
-            <p>Profit/Loss: Not Available</p>
-        </div>
+<small>
+BUY UP / BUY DOWN signals require a validated
+reference-price prediction model.
+</small>
 
-        <p>
-            <small>
-                Updated: {updated}
-                <br>
-                Refreshes every 60 seconds.
-                <br>
-                Market monitoring only.
-            </small>
-        </p>
+</div>
 
-    </body>
-    </html>
-    """
+
+<div class="card">
+
+<h2>Paper Position</h2>
+
+<p>
+Enter a trade you made or want to simulate.
+This does not place an order on Kalshi.
+</p>
+
+<label for="side">Direction</label>
+
+<select id="side">
+<option value="YES">UP / YES</option>
+<option value="NO">DOWN / NO</option>
+</select>
+
+<br><br>
+
+<label for="entryPrice">Entry price per contract ($)</label>
+
+<input
+id="entryPrice"
+type="number"
+min="0.001"
+max="1"
+step="0.001"
+placeholder="0.40">
+
+<br><br>
+
+<label for="quantity">Number of contracts</label>
+
+<input
+id="quantity"
+type="number"
+min="1"
+step="1"
+placeholder="5">
+
+<br>
+
+<button onclick="savePosition()">
+Track Paper Position
+</button>
+
+<button
+class="secondary"
+onclick="clearPosition()">
+Clear Position
+</button>
+
+<p id="positionStatus">
+No paper position tracked.
+</p>
+
+</div>
+
+
+<div class="card">
+
+<h2>Profit & Exit Monitor</h2>
+
+<div class="row">
+<span>Current selling bid</span>
+<strong id="exitBid">--</strong>
+</div>
+
+<div class="row">
+<span>Gross P/L</span>
+<strong id="profit">--</strong>
+</div>
+
+<div class="row">
+<span>Gross return</span>
+<strong id="profitPercent">--</strong>
+</div>
+
+<h2 id="exitSignal" class="yellow">
+NO POSITION
+</h2>
+
+<p id="exitReason">
+Enter a paper position to begin monitoring.
+</p>
+
+<small>
+P/L excludes fees and assumes all contracts
+could sell at the displayed bid.
+Actual execution may differ.
+</small>
+
+</div>
+
+
+<div class="card">
+
+<h2>Risk Management</h2>
+
+<p>Maximum Paper Trade: $5</p>
+
+<p>Daily Loss Limit Target: $15</p>
+
+<p>Early Profit Alert: +15%</p>
+
+<p>Take Profit Target: +25%</p>
+
+<p>Loss Warning: -15%</p>
+
+<p>Exit Review: 90 seconds before close</p>
+
+<p>Final Warning: 30 seconds before close</p>
+
+<p class="yellow">
+The daily loss limit is not yet enforced.
+</p>
+
+</div>
+
+
+<div class="card">
+
+<h2>Market Information</h2>
+
+<p id="lastUpdate">Waiting for data...</p>
+
+<p id="dataWarning"></p>
+
+<small>
+Paper position data is stored in this browser.
+It is not synchronized across devices.
+</small>
+
+</div>
+
+
+<script>
+
+const MAX_TRADE = 5;
+
+let market = null;
+
+let position = null;
+
+try {
+    position = JSON.parse(
+        localStorage.getItem("kashiPaperPosition")
+    );
+} catch (error) {
+    position = null;
+}
+
+function money(value) {
+    const number = Number(value);
+
+    if (!Number.isFinite(number)) {
+        return "--";
+    }
+
+    return "$" + number.toFixed(4);
+}
+
+function display(id, value) {
+    document.getElementById(id).textContent = value;
+}
+
+function secondsRemaining() {
+
+    if (!market || !market.close_time) {
+        return null;
+    }
+
+    const close = Date.parse(market.close_time);
+
+    if (!Number.isFinite(close)) {
+        return null;
+    }
+
+    return Math.max(
+        0,
+        Math.floor((close - Date.now()) / 1000)
+    );
+}
+
+function formatCountdown(seconds) {
+
+    if (seconds === null) {
+        return "--:--";
+    }
+
+    const minutes = Math.floor(seconds / 60);
+    const remainder = seconds % 60;
+
+    return String(minutes).padStart(2, "0")
+        + ":"
+        + String(remainder).padStart(2, "0");
+}
+
+function updateCountdown() {
+
+    const seconds = secondsRemaining();
+
+    display(
+        "countdown",
+        formatCountdown(seconds)
+    );
+
+    if (seconds === null) {
+        display(
+            "marketPhase",
+            "Market information unavailable"
+        );
+        return;
+    }
+
+    if (seconds === 0) {
+        display(
+            "marketPhase",
+            "MARKET CLOSED - WAIT FOR SETTLEMENT"
+        );
+    } else if (seconds <= 300) {
+        display(
+            "marketPhase",
+            "EXIT MANAGEMENT ONLY - NO NEW ENTRIES"
+        );
+    } else {
+        display(
+            "marketPhase",
+            "ENTRY WINDOW - FIRST 10 MINUTES"
+        );
+    }
+
+    updateExitMonitor();
+}
+
+function savePosition() {
+
+    if (!market || !market.market_active) {
+        alert("No active market available.");
+        return;
+    }
+
+    const seconds = secondsRemaining();
+
+    if (seconds === null || seconds <= 300) {
+        alert(
+            "New paper entries are disabled "
+            + "during the final five minutes."
+        );
+        return;
+    }
+
+    const side = document.getElementById(
+        "side"
+    ).value;
+
+    const entry = Number(
+        document.getElementById("entryPrice").value
+    );
+
+    const quantity = Number(
+        document.getElementById("quantity").value
+    );
+
+    if (
+        !Number.isFinite(entry)
+        || entry <= 0
+        || entry >= 1
+        || !Number.isInteger(quantity)
+        || quantity < 1
+    ) {
+        alert("Enter a valid price and quantity.");
+        return;
+    }
+
+    const cost = entry * quantity;
+
+    if (cost > MAX_TRADE) {
+        alert(
+            "Paper trade exceeds the $5 budget."
+        );
+        return;
+    }
+
+    position = {
+        ticker: market.ticker,
+        side: side,
+        entry: entry,
+        quantity: quantity,
+        createdAt: new Date().toISOString()
+    };
+
+    localStorage.setItem(
+        "kashiPaperPosition",
+        JSON.stringify(position)
+    );
+
+    updateExitMonitor();
+}
+
+function clearPosition() {
+
+    position = null;
+
+    localStorage.removeItem(
+        "kashiPaperPosition"
+    );
+
+    updateExitMonitor();
+}
+
+function updateExitMonitor() {
+
+    if (!position) {
+
+        display(
+            "positionStatus",
+            "No paper position tracked."
+        );
+
+        display("exitBid", "--");
+        display("profit", "--");
+        display("profitPercent", "--");
+        display("exitSignal", "NO POSITION");
+
+        display(
+            "exitReason",
+            "Enter a paper position to begin monitoring."
+        );
+
+        return;
+    }
+
+    display(
+        "positionStatus",
+        position.side
+        + " | "
+        + position.quantity
+        + " contracts | Entry "
+        + money(position.entry)
+    );
+
+    if (!market || !market.market_active) {
+
+        display("exitSignal", "DATA UNAVAILABLE");
+
+        display(
+            "exitReason",
+            "Cannot evaluate exit without active market data."
+        );
+
+        return;
+    }
+
+    if (position.ticker !== market.ticker) {
+
+        display("exitBid", "--");
+        display("profit", "--");
+        display("profitPercent", "--");
+
+        display(
+            "exitSignal",
+            "MARKET CHANGED"
+        );
+
+        display(
+            "exitReason",
+            "Your paper position belongs to a previous "
+            + "market. Check its settlement result."
+        );
+
+        return;
+    }
+
+    const bid = Number(
+        position.side === "YES"
+            ? market.yes_bid
+            : market.no_bid
+    );
+
+    if (
+        !Number.isFinite(bid)
+        || bid <= 0
+        || bid > 1
+    ) {
+
+        display(
+            "exitSignal",
+            "NO VALID BID"
+        );
+
+        display(
+            "exitReason",
+            "Cannot calculate an executable exit estimate."
+        );
+
+        return;
+    }
+
+    const entryCost = (
+        position.entry * position.quantity
+    );
+
+    const saleValue = (
+        bid * position.quantity
+    );
+
+    const grossProfit = saleValue - entryCost;
+
+    const profitPercent = (
+        grossProfit / entryCost
+    ) * 100;
+
+    display("exitBid", money(bid));
+
+    display(
+        "profit",
+        "$" + grossProfit.toFixed(2)
+    );
+
+    display(
+        "profitPercent",
+        profitPercent.toFixed(1) + "%"
+    );
+
+    const remaining = secondsRemaining();
+
+    const fetched = Date.parse(
+        market.fetched_at || ""
+    );
+
+    const dataAge = Date.now() - fetched;
+
+    if (
+        !Number.isFinite(dataAge)
+        || dataAge > 30000
+    ) {
+
+        display(
+            "exitSignal",
+            "STALE PRICE - CHECK KALSHI"
+        );
+
+        display(
+            "exitReason",
+            "Price data is too old for a reliable exit alert."
+        );
+
+        return;
+    }
+
+    if (remaining === 0) {
+
+        display(
+            "exitSignal",
+            "MARKET CLOSED"
+        );
+
+        display(
+            "exitReason",
+            "Wait for official settlement."
+        );
+
+    } else if (profitPercent >= 25) {
+
+        display(
+            "exitSignal",
+            "TAKE PROFIT ALERT"
+        );
+
+        display(
+            "exitReason",
+            "Gross profit target reached. "
+            + "Check fees and available liquidity."
+        );
+
+    } else if (profitPercent <= -15) {
+
+        display(
+            "exitSignal",
+            "LOSS WARNING"
+        );
+
+        display(
+            "exitReason",
+            "Paper loss threshold reached. "
+            + "Review the position."
+        );
+
+    } else if (remaining <= 30) {
+
+        display(
+            "exitSignal",
+            "FINAL EXIT WARNING"
+        );
+
+        display(
+            "exitReason",
+            "Less than 30 seconds remain. "
+            + "Check whether to sell or hold."
+        );
+
+    } else if (remaining <= 90) {
+
+        display(
+            "exitSignal",
+            "EXIT REVIEW"
+        );
+
+        display(
+            "exitReason",
+            "Less than 90 seconds remain."
+        );
+
+    } else if (profitPercent >= 15) {
+
+        display(
+            "exitSignal",
+            "EARLY PROFIT ALERT"
+        );
+
+        display(
+            "exitReason",
+            "Gross return exceeds 15%. "
+            + "Consider protecting the gain."
+        );
+
+    } else {
+
+        display(
+            "exitSignal",
+            "MONITOR POSITION"
+        );
+
+        display(
+            "exitReason",
+            "No configured exit threshold reached."
+        );
+    }
+}
+
+async function loadMarket() {
+
+    try {
+
+        const response = await fetch(
+            "/api/kalshi",
+            {cache: "no-store"}
+        );
+
+        if (!response.ok) {
+            throw new Error(
+                "Market endpoint returned "
+                + response.status
+            );
+        }
+
+        const data = await response.json();
+
+        if (!data.connected) {
+
+            display(
+                "connection",
+                data.status || "Market feed unavailable"
+            );
+
+            display(
+                "dataWarning",
+                "Market data unavailable. "
+                + "Do not rely on previous prices."
+            );
+
+            market = null;
+            updateCountdown();
+            return;
+        }
+
+        if (!data.market_active) {
+
+            display(
+                "connection",
+                "Connected - no active market"
+            );
+
+            market = null;
+            updateCountdown();
+            return;
+        }
+
+        market = data;
+
+        display(
+            "connection",
+            "Kalshi Connected"
+        );
+
+        display(
+            "ticker",
+            "Market: " + data.ticker
+        );
+
+        display(
+            "target",
+            money(data.target_price)
+        );
+
+        display(
+            "yesAsk",
+            money(data.yes_ask)
+        );
+
+        display(
+            "noAsk",
+            money(data.no_ask)
+        );
+
+        display(
+            "yesBid",
+            money(data.yes_bid)
+        );
+
+        display(
+            "noBid",
+            money(data.no_bid)
+        );
+
+        display(
+            "signal",
+            "WAIT"
+        );
+
+        display(
+            "signalReason",
+            "A validated BTC reference-price model "
+            + "is required before BUY signals."
+        );
+
+        display(
+            "lastUpdate",
+            "Data received: " + data.fetched_at
+        );
+
+        display(
+            "dataWarning",
+            "Prices are delayed by caching. "
+            + "Verify prices in Kalshi before acting."
+        );
+
+        updateCountdown();
+
+    } catch (error) {
+
+        market = null;
+
+        display(
+            "connection",
+            "Connection Error"
+        );
+
+        display(
+            "dataWarning",
+            error.message
+        );
+
+        updateCountdown();
+    }
+}
+
+loadMarket();
+
+setInterval(
+    loadMarket,
+    20000
+);
+
+setInterval(
+    updateCountdown,
+    1000
+);
+
+</script>
+
+</body>
+</html>
+""")
