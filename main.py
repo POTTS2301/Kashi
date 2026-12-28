@@ -85,3 +85,45 @@ def status():
         "kalshi_connected": False
     }
 
+import requests
+
+@app.get("/api/kalshi")
+def kalshi_market():
+    try:
+        response = requests.get(
+            "https://external-api-read.kalshi.com/trade-api/v2/markets",
+            params={
+                "series_ticker": "KXBTC15M",
+                "status": "open",
+                "limit": 100
+            },
+            timeout=10
+        )
+
+        response.raise_for_status()
+
+        markets = response.json().get("markets", [])
+
+        return {
+            "connected": True,
+            "market_count": len(markets),
+            "markets": [
+                {
+                    "ticker": market.get("ticker"),
+                    "title": market.get("title"),
+                    "yes_ask": market.get("yes_ask_dollars"),
+                    "no_ask": market.get("no_ask_dollars"),
+                    "target_price": market.get("floor_strike"),
+                    "close_time": market.get("close_time")
+                }
+                for market in markets
+            ],
+            "auto_trading": False
+        }
+
+    except requests.RequestException as error:
+        return {
+            "connected": False,
+            "error": str(error),
+            "auto_trading": False
+        }
