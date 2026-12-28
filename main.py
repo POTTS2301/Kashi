@@ -1250,3 +1250,270 @@ def get_brti():
             "status": "BRTI connection or configuration error",
             "auto_trading": False
         }
+# --------------------------------------------------
+# BTC DIRECTIONAL BIAS
+# --------------------------------------------------
+
+BIAS_CACHE_SECONDS = 15
+BIAS_NEUTRAL_PERCENT = 0.03
+MOMENTUM_THRESHOLD_USD = 3.00
+
+bias_cache_lock = threading.Lock()
+
+bias_cache = {
+    "data": None,
+    "updated": 0
+}
+
+
+def calculate_directional_bias():
+
+    now = time.monotonic()
+
+    with bias_cache_lock:
+
+        if (
+            bias_cache["data"] is not None
+            and now - bias_cache["updated"]
+            < BIAS_CACHE_SECONDS
+        ):
+            return bias_cache["data"]
+
+        result = {
+            "connected": False,
+            "bias": "WAIT",
+            "recommendation": "WAIT",
+            "reason": "Reference data unavailable",
+            "auto_trading": False
+        }
+
+        # Existing Kalshi market-data function
+        market = get_kalshi_data()
+
+        if not market.get("connected"):
+            result["reason"] = (
+                "Kalshi market connection unavailable"
+            )
+            return result
+
+        if not market.get("market_active"):
+            result["reason"] = (
+                "No active BTC 15-minute market"
+            )
+            return result
+
+        # Existing authenticated BRTI function
+        brti = get_brti()
+
+        if not brti.get("connected"):
+            result["reason"] = (
+                "BRTI reference-price connection unavailable"
+            )
+            return result
+
+        try:
+
+            payload = brti["data"]["payload"]
+
+            if not isinstance(payload, list):
+                raise ValueError("Invalid BRTI payload")
+
+            # Use valid timestamped observations.
+            observations = []
+
+            for item in payload:
+
+                try:
+                    price = float(item["value"])
+                    timestamp = int(item["time"])
+
+                    if price > 0:
+                        observations.append(
+                            (timestamp, price)
+                        )
+
+                except (KeyError, ValueError, TypeError):
+                    continue
+
+            observations.sort(key=lambda x: x[0])
+
+            if len(observations) < 2:
+                raise ValueError(
+                    "Insufficient BRTI observations"
+                )
+
+            latest_timestamp, current_price = (
+                observations[-1]
+            )
+
+            current_timestamp = int(
+                time.time() * 1000
+            )
+
+            data_age_seconds = (
+                current_timestamp - latest_timestamp
+            ) / 1000
+
+            if (
+                data_age_seconds < -5
+                or data_age_seconds > 30
+            ):
+                raise ValueError(
+                    "BRTI data is stale or timestamp is invalid"
+                )
+
+            # Compare against a reading approximately
+            # 20 seconds earlier.
+            target_timestamp = (
+                latest_timestamp - 20000
+            )
+
+            older = [
+                item for item in observations
+                if item[0] <= target_timestamp
+            ]
+
+            if not older:
+                raise ValueError(
+                    "Not enough BRTI history for momentum"
+                )
+
+            previous_price = older[-1][1]
+
+            target = float(
+                market["target_price"]
+            )
+
+            if target <= 0:
+                raise ValueError(
+                    "Invalid market target"
+                )
+
+            difference = current_price - target
+
+            difference_percent = (
+                difference / target
+            ) * 100
+
+            momentum = (
+                current_price - previous_price
+            )
+
+            remaining = int(
+                market["seconds_remaining"]
+            )
+
+            # --------------------------------------
+            # DIRECTIONAL BIAS RULES
+            # --------------------------------------
+
+            if remaining <= 300:
+
+                bias = "EXIT MANAGEMENT"
+
+                reason = (
+                    "Final five minutes. "
+                    "New entries are disabled."
+                )
+
+            elif (
+                abs(difference_percent)
+                < BIAS_NEUTRAL_PERCENT
+            ):
+
+                bias = "NEUTRAL"
+
+                reason = (
+                    "Bitcoin is too close to "
+                    "the settlement target."
+                )
+
+            elif (
+                difference_percent
+                >= BIAS_NEUTRAL_PERCENT
+                and momentum
+                >= MOMENTUM_THRESHOLD_USD
+            ):
+
+                bias = "UP"
+
+                reason = (
+                    "BRTI is above the target "
+                    "and short-term momentum is positive."
+                )
+
+            elif (
+                difference_percent
+                <= -BIAS_NEUTRAL_PERCENT
+                and momentum
+                <= -MOMENTUM_THRESHOLD_USD
+            ):
+
+                bias = "DOWN"
+
+                reason = (
+                    "BRTI is below the target "
+                    "and short-term momentum is negative."
+                )
+
+            else:
+
+                bias = "NEUTRAL"
+
+                reason = (
+                    "Price position and momentum "
+                    "do not provide a clear directional bias."
+                )
+
+            result = {
+                "connected": True,
+                "ticker": market.get("ticker"),
+                "brti_price": round(
+                    current_price, 2
+                ),
+                "target_price": round(
+                    target, 2
+                ),
+                "difference_usd": round(
+                    difference, 2
+                ),
+                "difference_percent": round(
+                    difference_percent, 4
+                ),
+                "momentum_20s_usd": round(
+                    momentum, 2
+                ),
+                "seconds_remaining": remaining,
+                "data_age_seconds": round(
+                    data_age_seconds, 1
+                ),
+                "bias": bias,
+                "recommendation": "WAIT",
+                "reason": reason,
+                "auto_trading": False
+            }
+
+            bias_cache["data"] = result
+
+            bias_cache["updated"] = (
+                time.monotonic()
+            )
+
+            return result
+
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            IndexError
+        ) as error:
+
+            result["reason"] = str(error)
+
+            return result
+
+
+@app.get("/api/bias")
+def directional_bias_endpoint():
+
+    return calculate_directional_bias()
