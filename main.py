@@ -1,16 +1,19 @@
+from datetime import datetime, timezone
+
 import os
 import base64
+import time
+import threading
+import requests
+
+from html import escape
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKeyfrom datetime import datetime, timezone
-from html import escape
-from threading import Lock
-import time
-
-import requests
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 app = FastAPI(title="Kashi BTC 15-Minute Trading Bot")
 
