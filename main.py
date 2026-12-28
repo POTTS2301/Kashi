@@ -1,12 +1,10 @@
 from datetime import datetime, timezone
-
+from html import escape
+from threading import Lock
 import os
 import base64
 import time
-import threading
 import requests
-
-from html import escape
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
